@@ -84,7 +84,7 @@ LABELS = [
     ("Project Details", "description"),
 ]
 
-DEFAULT_NOTIFY_EMAIL = "expertsscoder@gamil.com"
+DEFAULT_NOTIFY_EMAIL = "expertsscoder@gmail.com"
 
 def missing_email_settings():
     keys = ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD")
