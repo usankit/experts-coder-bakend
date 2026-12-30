@@ -4,6 +4,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response, BackgroundTasks, Depends
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, func, inspect, text
@@ -121,6 +122,18 @@ def notify(lead_id):
         l.email_status = ", ".join(result); s.commit()
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+frontend_origins = [
+    origin.strip()
+    for origin in os.getenv("FRONTEND_ORIGINS", "https://frontend-2-tkli.onrender.com").split(",")
+    if origin.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=frontend_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Content-Type"],
+)
 
 
 class Contact(BaseModel):
