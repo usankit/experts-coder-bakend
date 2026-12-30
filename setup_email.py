@@ -4,7 +4,7 @@ from pathlib import Path
 
 user = input("Gmail address that sends the emails: ").strip()
 pw = getpass("Gmail App Password (typing is hidden): ").replace(" ", "")
-to = input(f"Send enquiries to [{user}]: ").strip() or user
+to = input("Send enquiries to [expertsscoder@gamil.com]: ").strip() or "expertsscoder@gamil.com"
 env = Path(__file__).with_name(".env")
 env.write_text(f"SMTP_HOST=smtp.gmail.com\nSMTP_PORT=587\nSMTP_USER={user}\n"
                f"SMTP_PASSWORD={pw}\nNOTIFY_EMAIL={to}\n"

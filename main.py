@@ -84,8 +84,10 @@ LABELS = [
     ("Project Details", "description"),
 ]
 
+DEFAULT_NOTIFY_EMAIL = "expertsscoder@gamil.com"
+
 def missing_email_settings():
-    keys = ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "NOTIFY_EMAIL")
+    keys = ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD")
     return [k for k in keys if not os.getenv(k)]
 
 if missing_email_settings():
@@ -105,7 +107,7 @@ def notify(lead_id):
         body = "NEW PROJECT ENQUIRY — EXPERTS CODER\n\n" + "\n".join(
             f"{a}: {getattr(l,b) or 'Not provided'}" for a, b in LABELS)
         body += f"\n\nEnquiry ID: EC-{l.id:05d}\nReceived At: {l.created} UTC"
-        jobs = [("owner", lambda: send(os.environ["NOTIFY_EMAIL"],
+        jobs = [("owner", lambda: send(os.getenv("NOTIFY_EMAIL") or DEFAULT_NOTIFY_EMAIL,
                     f"New Project Enquiry – {l.full_name}  – {l.service}", body, l.email)),
                 ("customer", lambda: send(l.email, "We received your enquiry – Experts Coder",
                     "Thank you for contacting Experts Coder! Our team will review your requirements and get back to you."))]
