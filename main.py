@@ -1,4 +1,4 @@
-import os, csv, io, time, hmac, hashlib, secrets, smtplib
+import os, csv, io, time, hmac, hashlib, secrets, smtplib, ssl, logging, threading
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -7,13 +7,16 @@ from fastapi import FastAPI, HTTPException, Request, Response, BackgroundTasks, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, func, inspect, text
+from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, func, inspect, text, update as sql_update
 from sqlalchemy.orm import declarative_base, Session
 
 load_dotenv(Path(__file__).with_name(".env"))
 engine = create_engine(os.getenv("DATABASE_URL", "sqlite:///./experts.db"))
 Base = declarative_base()
 now = lambda: datetime.now(timezone.utc).replace(tzinfo=None)
+log = logging.getLogger("uvicorn.error")  # appears in the server and Render logs
+IST = timezone(timedelta(hours=5, minutes=30))
+contact_lock = threading.Lock()  # one duplicate check + save at a time
 
 
 class Lead(Base):
@@ -76,52 +79,86 @@ def limit(req, key, n, secs=600):
     hits[k].append(t)
 
 
-LABELS = [
-    ("Full Name", "full_name"),
-    ("Email Address", "email"),
-    ("Phone Number", "phone"),
-    ("Service Required", "service"),
-    ("Project Details", "description"),
-]
-
-DEFAULT_NOTIFY_EMAIL = "expertsscoder@gmail.com"
-
 def missing_email_settings():
-    keys = ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD")
-    return [k for k in keys if not os.getenv(k)]
+    required = ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD")
+    return [key for key in required if not os.getenv(key)]
+
 
 if missing_email_settings():
     print("WARNING: email is OFF. Run: python setup_email.py")
 
-def send(to, subject, body, reply=None):
-    m = EmailMessage()
-    m["From"] = os.environ["SMTP_USER"]; m["To"] = to; m["Subject"] = " ".join(subject.split())
-    if reply: m["Reply-To"] = reply
-    m.set_content(body)
-    with smtplib.SMTP(os.environ["SMTP_HOST"], int(os.getenv("SMTP_PORT", 587)), timeout=20) as s:
-        s.starttls(); s.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"]); s.send_message(m)
 
-def notify(lead_id):
-    with Session(engine) as s:
-        l = s.get(Lead, lead_id)
-        body = "NEW PROJECT ENQUIRY — EXPERTS CODER\n\n" + "\n".join(
-            f"{a}: {getattr(l,b) or 'Not provided'}" for a, b in LABELS)
-        body += f"\n\nEnquiry ID: EC-{l.id:05d}\nReceived At: {l.created} UTC"
-        jobs = [("owner", lambda: send(os.getenv("NOTIFY_EMAIL") or DEFAULT_NOTIFY_EMAIL,
-                    f"New Project Enquiry – {l.full_name}  – {l.service}", body, l.email)),
-                ("customer", lambda: send(l.email, "We received your enquiry – Experts Coder",
-                    "Thank you for contacting Experts Coder! Our team will review your requirements and get back to you."))]
-        result = []
-        if missing_email_settings():
-            result, jobs = ["not sent: run setup_email.py and restart"], []
-        for name, job in jobs:
-            for attempt in range(3):
-                try:
-                    job(); result.append(f"{name}: sent"); break
-                except Exception as e:
-                    if attempt == 2: result.append(f"{name}: failed ({type(e).__name__})")
-                    else: time.sleep(5)
-        l.email_status = ", ".join(result); s.commit()
+def send_email(to, subject, body, reply_to=None):
+    message = EmailMessage()
+    message["From"] = os.environ["SMTP_USER"]
+    message["To"] = to
+    message["Subject"] = " ".join(subject.split())
+    if reply_to:
+        message["Reply-To"] = reply_to
+    message.set_content(body)
+
+    with smtplib.SMTP(
+        os.environ["SMTP_HOST"],
+        int(os.getenv("SMTP_PORT", "587")),
+        timeout=20,
+    ) as smtp:
+        smtp.starttls(context=ssl.create_default_context())  # verifies Gmail's certificate
+        # Google shows App Passwords with spaces; strip them.
+        smtp.login(os.environ["SMTP_USER"], "".join(os.environ["SMTP_PASSWORD"].split()))
+        smtp.send_message(message)
+
+
+def notify_new_lead(lead_id):
+    """Emails the business (never the customer) once for a saved enquiry."""
+    try:
+        with Session(engine) as session:
+            # Claim the enquiry first, so it can only ever be emailed once.
+            claimed = session.execute(
+                sql_update(Lead)
+                .where(Lead.id == lead_id, Lead.email_status == "pending")
+                .values(email_status="owner: sending")
+            ).rowcount
+            session.commit()
+            if not claimed:
+                return
+
+            lead = session.get(Lead, lead_id)
+            submitted = lead.created.replace(tzinfo=timezone.utc).astimezone(IST)
+
+            body = f"""NEW PROJECT ENQUIRY - EXPERTS CODER
+
+Enquiry ID: EC-{lead.id:05d}
+Submitted: {submitted:%d %b %Y, %I:%M %p} IST
+
+Full Name: {lead.full_name}
+Email Address: {lead.email}
+Phone Number: {lead.phone or 'Not provided'}
+Service Required: {lead.service}
+
+Project Details:
+{lead.description or 'Not provided'}
+"""
+
+            try:
+                missing = missing_email_settings()
+                if missing:
+                    raise ValueError(f"Missing email settings: {', '.join(missing)}")
+
+                send_email(
+                    os.getenv("NOTIFY_EMAIL") or "expertsscoder@gmail.com",
+                    f"New Project Enquiry EC-{lead.id:05d} - {lead.full_name}",
+                    body,
+                    reply_to=lead.email,
+                )
+                lead.email_status = "owner: sent"
+                log.info("Notification sent for enquiry EC-%05d", lead.id)
+            except Exception as error:
+                lead.email_status = f"owner: failed ({type(error).__name__})"
+                log.exception("Email failed for enquiry EC-%05d", lead.id)
+
+            session.commit()
+    except Exception:
+        log.exception("Notification task failed for enquiry id %s", lead_id)
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 frontend_origins = [
@@ -168,22 +205,23 @@ def contact(
     if c.website:
         return {"ok": True}
 
-    dup = s.query(Lead).filter(
-        Lead.email == c.email,
-        Lead.description == c.description,
-        Lead.service == c.service,
-        Lead.created > now() - timedelta(minutes=10)
-    ).first()
+    with contact_lock:
+        dup = s.query(Lead).filter(
+            Lead.email == c.email,
+            Lead.description == c.description,
+            Lead.service == c.service,
+            Lead.created > now() - timedelta(minutes=10)
+        ).first()
 
-    if not dup:
-        lead_data = c.model_dump(exclude={"website"})
-        l = Lead(**lead_data)
+        if not dup:
+            lead_data = c.model_dump(exclude={"website"})
+            l = Lead(**lead_data)
 
-        s.add(l)
-        s.commit()
-        s.refresh(l)
+            s.add(l)
+            s.commit()
+            s.refresh(l)
 
-        bg.add_task(notify, l.id)
+            bg.add_task(notify_new_lead, l.id)
 
     return {"ok": True}
 
