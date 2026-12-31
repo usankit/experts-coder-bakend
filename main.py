@@ -67,6 +67,28 @@ def hash_pw(pw, salt=None):
     salt = salt or secrets.token_hex(16)
     return salt + "$" + hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 600_000).hex()
 
+def bootstrap_admin():
+    username = os.getenv("ADMIN_USERNAME")
+    password = os.getenv("ADMIN_PASSWORD")
+    if not username and not password:
+        return
+    if not username or not password:
+        raise RuntimeError("Set both ADMIN_USERNAME and ADMIN_PASSWORD to create the initial admin.")
+    username = username.strip()
+    if not username or len(username) > 60:
+        raise RuntimeError("ADMIN_USERNAME must be between 1 and 60 characters.")
+    if not 10 <= len(password) <= 200:
+        raise RuntimeError("ADMIN_PASSWORD must be between 10 and 200 characters.")
+
+    with Session(engine) as s:
+        if s.query(Admin.id).first():
+            return
+        s.add(Admin(username=username, password=hash_pw(password)))
+        s.commit()
+        log.info("Created the initial admin account from environment settings.")
+
+bootstrap_admin()
+
 def db():
     with Session(engine) as s:
         yield s
