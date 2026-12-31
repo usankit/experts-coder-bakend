@@ -70,7 +70,10 @@ def hash_pw(pw, salt=None):
 def bootstrap_admin():
     username = os.getenv("ADMIN_USERNAME")
     password = os.getenv("ADMIN_PASSWORD")
+    reset_password = os.getenv("ADMIN_RESET_PASSWORD") == "1"
     if not username and not password:
+        if reset_password:
+            raise RuntimeError("Set ADMIN_USERNAME and ADMIN_PASSWORD when ADMIN_RESET_PASSWORD=1.")
         return
     if not username or not password:
         raise RuntimeError("Set both ADMIN_USERNAME and ADMIN_PASSWORD to create the initial admin.")
@@ -81,7 +84,15 @@ def bootstrap_admin():
         raise RuntimeError("ADMIN_PASSWORD must be between 10 and 200 characters.")
 
     with Session(engine) as s:
+        admin = s.query(Admin).filter_by(username=username).first()
         if s.query(Admin.id).first():
+            if reset_password:
+                if not admin:
+                    raise RuntimeError("ADMIN_USERNAME must match the existing account to reset its password.")
+                admin.password = hash_pw(password)
+                s.query(Login).delete()
+                s.commit()
+                log.warning("Admin password reset; remove ADMIN_RESET_PASSWORD from the environment now.")
             return
         s.add(Admin(username=username, password=hash_pw(password)))
         s.commit()
