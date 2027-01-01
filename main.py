@@ -2,12 +2,13 @@ import os, csv, io, time, hmac, hashlib, secrets, smtplib, ssl, logging, threadi
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
+from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response, BackgroundTasks, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, func, inspect, text, update as sql_update
+from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey, func, inspect, text, update as sql_update
 from sqlalchemy.orm import declarative_base, Session
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -33,6 +34,15 @@ class Lead(Base):
 
     status = Column(String(30), default="New")
     email_status = Column(String(200), default="pending")
+
+class LeadActivity(Base):
+    __tablename__ = "lead_activity"
+    id = Column(Integer, primary_key=True)
+    lead_id = Column(Integer, ForeignKey("leads.id"), nullable=False, index=True)
+    from_status = Column(String(30), nullable=False)
+    to_status = Column(String(30), nullable=False)
+    note = Column(Text, nullable=False)
+    created = Column(DateTime, default=now, nullable=False)
 
 class Visit(Base):
     __tablename__ = "visits"
@@ -300,22 +310,64 @@ def logout(req: Request, res: Response, s: Session = Depends(admin)):
 row = lambda o: {c.name: getattr(o, c.name) for c in o.__table__.columns}
 
 @app.get("/api/admin/data")
-def data(s: Session = Depends(admin)):
+def data(start: Optional[datetime] = None, end: Optional[datetime] = None, s: Session = Depends(admin)):
+    if (start is None) != (end is None):
+        raise HTTPException(422, "Provide both start and end times for a date filter.")
+    lead_query = s.query(Lead)
+    if start is not None and end is not None:
+        if start.tzinfo is None or end.tzinfo is None:
+            raise HTTPException(422, "Date filter boundaries must include a timezone.")
+        start_utc = start.astimezone(timezone.utc).replace(tzinfo=None)
+        end_utc = end.astimezone(timezone.utc).replace(tzinfo=None)
+        if end_utc <= start_utc:
+            raise HTTPException(422, "Date filter end must be after its start.")
+        lead_query = lead_query.filter(Lead.created >= start_utc, Lead.created < end_utc)
     unique = s.query(func.count(func.distinct(Visit.visitor))).scalar()
     leads = s.query(Lead).count()
     return {"views": s.query(Visit).count(), "unique": unique, "total": leads,
             "new": s.query(Lead).filter_by(status="New").count(),
-            "leads": [row(x) for x in s.query(Lead).order_by(Lead.id.desc()).limit(200)],
+            "leads": [row(x) for x in lead_query.order_by(Lead.id.desc()).limit(200)],
             "visits": [row(x) for x in s.query(Visit).order_by(Visit.id.desc()).limit(100)]}
 
-class Status(BaseModel):
-    status: str = Field(max_length=30)
+class StatusUpdate(BaseModel):
+    status: str = Field(min_length=1, max_length=30)
+    remark: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("remark")
+    @classmethod
+    def validate_remark(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("Add a remark before saving the status update.")
+        return value
 
 @app.patch("/api/admin/leads/{i}")
-def update(i: int, b: Status, s: Session = Depends(admin)):
+def update(i: int, b: StatusUpdate, s: Session = Depends(admin)):
     l = s.get(Lead, i)
     if not l: raise HTTPException(404, "Not found")
-    l.status = b.status; s.commit(); return {"ok": True}
+    if b.status not in {"New", "Contacted", "In Discussion", "Proposal Sent", "Converted", "Rejected", "Archived"}:
+        raise HTTPException(422, "Choose a valid enquiry status.")
+    s.add(LeadActivity(
+        lead_id=i,
+        from_status=l.status,
+        to_status=b.status,
+        note=b.remark,
+    ))
+    l.status = b.status
+    s.commit()
+    return {"ok": True}
+
+@app.get("/api/admin/leads/{i}/activity")
+def lead_activity(i: int, s: Session = Depends(admin)):
+    if not s.get(Lead, i):
+        raise HTTPException(404, "Not found")
+    return [
+        row(activity)
+        for activity in s.query(LeadActivity)
+        .filter_by(lead_id=i)
+        .order_by(LeadActivity.id.desc())
+        .limit(100)
+    ]
 
 @app.get("/api/admin/export")
 def export(s: Session = Depends(admin)):
