@@ -1,18 +1,23 @@
-import os, csv, io, time, hmac, hashlib, secrets, smtplib, ssl, logging, threading
+import os, re, csv, io, time, hmac, hashlib, secrets, logging, threading
 from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response, BackgroundTasks, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey, func, inspect, text, update as sql_update
 from sqlalchemy.orm import declarative_base, Session
+from sqlalchemy.exc import IntegrityError
 
 load_dotenv(Path(__file__).with_name(".env"))
-engine = create_engine(os.getenv("DATABASE_URL", "sqlite:///./experts.db"))
+import email_service  # after load_dotenv so it sees .env
+# Name the installed driver: SQLAlchemy 2.1 would otherwise expect psycopg 3 for postgresql:// URLs.
+engine = create_engine(re.sub(r"^postgres(ql)?://", "postgresql+psycopg2://",
+                              os.getenv("DATABASE_URL", "sqlite:///./experts.db")))
 Base = declarative_base()
 now = lambda: datetime.now(timezone.utc).replace(tzinfo=None)
 log = logging.getLogger("uvicorn.error")  # appears in the server and Render logs
@@ -54,6 +59,7 @@ class Admin(Base):
 class Login(Base):
     __tablename__ = "logins"
     token = Column(String(64), primary_key=True); expires = Column(DateTime)
+    admin_id = Column(Integer, index=True)  # owner, so one admin's sessions can be revoked
 def upgrade_old_leads():
     """Moves enquiries from the earlier first/last name table into the new one."""
     insp = inspect(engine)
@@ -70,8 +76,17 @@ def upgrade_old_leads():
         if engine.dialect.name == "postgresql":
             con.execute(text("SELECT setval(pg_get_serial_sequence('leads','id'), COALESCE(max(id),1)) FROM leads"))
 
+def upgrade_logins():
+    """Adds logins.admin_id to an existing database. Older sessions must sign in again."""
+    if "admin_id" in [c["name"] for c in inspect(engine).get_columns("logins")]:
+        return
+    with engine.begin() as con:
+        con.execute(text("ALTER TABLE logins ADD COLUMN admin_id INTEGER"))
+        con.execute(text("CREATE INDEX IF NOT EXISTS ix_logins_admin_id ON logins (admin_id)"))
+
 upgrade_old_leads()
 Base.metadata.create_all(engine)
+upgrade_logins()
 
 def hash_pw(pw, salt=None):
     salt = salt or secrets.token_hex(16)
@@ -122,33 +137,13 @@ def limit(req, key, n, secs=600):
     hits[k].append(t)
 
 
-def missing_email_settings():
-    required = ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD")
-    return [key for key in required if not os.getenv(key)]
+NOTIFY_DEFAULT = "expertsscoder@gmail.com"
 
+def notify_address():
+    return os.getenv("NOTIFY_EMAIL") or NOTIFY_DEFAULT
 
-if missing_email_settings():
-    print("WARNING: email is OFF. Run: python setup_email.py")
-
-
-def send_email(to, subject, body, reply_to=None):
-    message = EmailMessage()
-    message["From"] = os.environ["SMTP_USER"]
-    message["To"] = to
-    message["Subject"] = " ".join(subject.split())
-    if reply_to:
-        message["Reply-To"] = reply_to
-    message.set_content(body)
-
-    with smtplib.SMTP(
-        os.environ["SMTP_HOST"],
-        int(os.getenv("SMTP_PORT", "587")),
-        timeout=20,
-    ) as smtp:
-        smtp.starttls(context=ssl.create_default_context())  # verifies Gmail's certificate
-        # Google shows App Passwords with spaces; strip them.
-        smtp.login(os.environ["SMTP_USER"], "".join(os.environ["SMTP_PASSWORD"].split()))
-        smtp.send_message(message)
+if email_service.missing_settings():
+    log.warning("Email is OFF. Missing: %s", ", ".join(email_service.missing_settings()))
 
 
 def notify_new_lead(lead_id):
@@ -183,38 +178,47 @@ Project Details:
 """
 
             try:
-                missing = missing_email_settings()
-                if missing:
-                    raise ValueError(f"Missing email settings: {', '.join(missing)}")
-
-                send_email(
-                    os.getenv("NOTIFY_EMAIL") or "expertsscoder@gmail.com",
-                    f"New Project Enquiry EC-{lead.id:05d} - {lead.full_name}",
+                email_service.send_email(
+                    notify_address(),
+                    "New Project Enquiry – Experts Coder",
                     body,
                     reply_to=lead.email,
+                    idempotency_key=f"lead-{lead.id}-{int(lead.created.timestamp())}",
                 )
                 lead.email_status = "owner: sent"
                 log.info("Notification sent for enquiry EC-%05d", lead.id)
-            except Exception as error:
-                lead.email_status = f"owner: failed ({type(error).__name__})"
-                log.exception("Email failed for enquiry EC-%05d", lead.id)
+            except email_service.EmailError as error:
+                lead.email_status = f"owner: failed ({error})"[:200]
+                log.error("Email failed for enquiry EC-%05d: %s", lead.id, error)
 
             session.commit()
     except Exception:
         log.exception("Notification task failed for enquiry id %s", lead_id)
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+@app.exception_handler(RequestValidationError)
+async def safe_validation_error(request: Request, exc: RequestValidationError):
+    # FastAPI's default reply echoes the input, which can include passwords and secret keys.
+    return JSONResponse(status_code=422, content={"detail": [
+        {"loc": list(e["loc"]), "msg": e["msg"]} for e in exc.errors()]})
+
+COOKIE_SECURE = os.getenv("COOKIE_SECURE") == "1"
 frontend_origins = [
-    origin.strip()
+    origin.strip().rstrip("/")
     for origin in os.getenv("FRONTEND_ORIGINS", "https://frontend-2-tkli.onrender.com").split(",")
     if origin.strip()
 ]
+if "*" in frontend_origins:
+    raise RuntimeError("FRONTEND_ORIGINS cannot be '*' because admin requests use cookies.")
+if not COOKIE_SECURE:  # local development through the Vite proxy
+    frontend_origins += ["http://localhost:5173", "http://127.0.0.1:5173"]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=frontend_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "X-CSRF-Token"],
 )
 
 
@@ -266,7 +270,7 @@ def contact(
 
             bg.add_task(notify_new_lead, l.id)
 
-    return {"ok": True}
+    return {"ok": True, "message": "Your enquiry has been received."}
 
 
 class Hit(BaseModel):
@@ -285,32 +289,169 @@ class Creds(BaseModel):
     username: str
     password: str = Field(max_length=200)
 
+def check_origin(req: Request):
+    """Browsers always send Origin on cross-site POST/PATCH; Postman sends none."""
+    origin = req.headers.get("origin")
+    if origin and origin not in frontend_origins and urlsplit(origin).netloc != req.headers.get("host"):
+        raise HTTPException(403, "This origin is not allowed.")
+
+def csrf_for(token):
+    return hashlib.sha256(("csrf:" + token).encode()).hexdigest()
+
+def cookie_settings():
+    # Netlify and Render are different sites, so production needs SameSite=None + Secure.
+    return {"httponly": True, "secure": COOKIE_SECURE, "samesite": "none" if COOKIE_SECURE else "lax", "path": "/"}
+
+def password_matches(password, stored):
+    return hmac.compare_digest(hash_pw(password, stored.split("$")[0]), stored)
+
 @app.post("/api/admin/login")
 def login(c: Creds, req: Request, res: Response, s: Session = Depends(db)):
+    check_origin(req)
     limit(req, "login", 5)
     a = s.query(Admin).filter_by(username=c.username).first()
-    if not a or not hmac.compare_digest(hash_pw(c.password, a.password.split("$")[0]), a.password):
+    if not a or not password_matches(c.password, a.password):
         raise HTTPException(401, "Wrong username or password.")
     token = secrets.token_hex(32)
-    s.add(Login(token=token, expires=now() + timedelta(hours=8))); s.commit()
-    res.set_cookie("ec_session", token, httponly=True, samesite="strict",
-                   secure=os.getenv("COOKIE_SECURE") == "1", max_age=28800)
-    return {"ok": True}
+    s.query(Login).filter(Login.expires < now()).delete()
+    s.add(Login(token=token, admin_id=a.id, expires=now() + timedelta(hours=8))); s.commit()
+    res.set_cookie("ec_session", token, max_age=28800, **cookie_settings())
+    return {"ok": True, "csrf_token": csrf_for(token)}
 
 def admin(req: Request, s: Session = Depends(db)):
-    l = s.get(Login, req.cookies.get("ec_session", ""))
-    if not l or l.expires < now(): raise HTTPException(401, "Please sign in.")
+    token = req.cookies.get("ec_session", "")
+    l = s.get(Login, token)
+    if not l or l.expires < now() or l.admin_id is None or not s.get(Admin, l.admin_id):
+        raise HTTPException(401, "Please sign in.")
+    if req.method not in ("GET", "HEAD", "OPTIONS"):
+        check_origin(req)
+        sent = req.headers.get("x-csrf-token", "")
+        if not hmac.compare_digest(sent.encode(), csrf_for(token).encode()):
+            raise HTTPException(403, "Security token missing or invalid. Refresh the page and try again.")
     return s
 
 @app.post("/api/admin/logout")
 def logout(req: Request, res: Response, s: Session = Depends(admin)):
     s.query(Login).filter_by(token=req.cookies["ec_session"]).delete(); s.commit()
-    res.delete_cookie("ec_session"); return {"ok": True}
+    res.delete_cookie("ec_session", **cookie_settings()); return {"ok": True}
+
+
+USERNAME_RULE = re.compile(r"[A-Za-z0-9_.@-]{3,60}")
+
+def valid_password(value):
+    if not value.strip():
+        raise ValueError("Password cannot be blank.")
+    return value
+
+class NewAdmin(BaseModel):
+    username: str = Field(max_length=100)
+    password: str = Field(min_length=10, max_length=200)
+    _password = field_validator("password")(valid_password)
+
+    @field_validator("username")
+    @classmethod
+    def valid_username(cls, value):
+        value = value.strip()
+        if not USERNAME_RULE.fullmatch(value):
+            raise ValueError("Username must be 3-60 characters: letters, numbers, _ . @ -")
+        return value
+
+class SetupAdmin(NewAdmin):
+    setup_key: str = Field(max_length=200)
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(max_length=200)
+    new_password: str = Field(min_length=10, max_length=200)
+    _password = field_validator("new_password")(valid_password)
+
+class Recovery(BaseModel):
+    username: str = Field(max_length=100)
+    recovery_key: str = Field(max_length=200)
+    new_password: str = Field(min_length=10, max_length=200)
+    _password = field_validator("new_password")(valid_password)
+
+MIN_KEY_LENGTH = 32
+
+def check_secret(env_name, provided):
+    expected = os.getenv(env_name, "")
+    if len(expected) < MIN_KEY_LENGTH:
+        log.warning("%s is unset or shorter than %d characters; endpoint disabled.", env_name, MIN_KEY_LENGTH)
+        raise HTTPException(503, "This feature is not configured on the server.")
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
+        raise HTTPException(401, "Not authorised.")
+
+def add_admin(s, username, password):
+    if s.query(Admin).filter(func.lower(Admin.username) == username.lower()).first():
+        raise HTTPException(409, "That username already exists.")
+    s.add(Admin(username=username, password=hash_pw(password)))
+    try:
+        s.commit()
+    except IntegrityError:
+        s.rollback()
+        raise HTTPException(409, "That username already exists.")
+    log.info("Administrator account created.")
+    return {"ok": True, "username": username}
+
+setup_lock = threading.Lock()
+
+@app.post("/api/admin/setup", status_code=201)
+def setup_admin(b: SetupAdmin, req: Request, s: Session = Depends(db)):
+    check_origin(req)
+    limit(req, "setup", 5)
+    check_secret("ADMIN_SETUP_KEY", b.setup_key)
+    with setup_lock:
+        if engine.dialect.name == "postgresql":  # also blocks a second server instance
+            s.execute(text("SELECT pg_advisory_xact_lock(727001)"))
+        if s.query(Admin.id).first():
+            raise HTTPException(403, "Setup is already complete.")
+        return add_admin(s, b.username, b.password)
+
+@app.post("/api/admin/users", status_code=201)
+def create_admin_user(b: NewAdmin, s: Session = Depends(admin)):
+    return add_admin(s, b.username, b.password)
+
+@app.post("/api/admin/password")
+def change_password(b: PasswordChange, req: Request, res: Response, s: Session = Depends(admin)):
+    limit(req, "password", 5)
+    a = s.get(Admin, s.get(Login, req.cookies["ec_session"]).admin_id)
+    if not password_matches(b.current_password, a.password):
+        raise HTTPException(400, "Current password is incorrect.")
+    if b.new_password == b.current_password:
+        raise HTTPException(422, "New password must be different from the current one.")
+    a.password = hash_pw(b.new_password)
+    s.query(Login).filter_by(admin_id=a.id).delete()
+    s.commit()
+    res.delete_cookie("ec_session", **cookie_settings())
+    return {"ok": True, "message": "Password changed. Please sign in again."}
+
+@app.post("/api/admin/recovery")
+def recover_password(b: Recovery, req: Request, s: Session = Depends(db)):
+    check_origin(req)
+    limit(req, "recovery", 5)
+    check_secret("ADMIN_RECOVERY_KEY", b.recovery_key)
+    a = s.query(Admin).filter_by(username=b.username.strip()).first()
+    if not a:
+        raise HTTPException(400, "Password recovery failed.")
+    a.password = hash_pw(b.new_password)
+    s.query(Login).filter_by(admin_id=a.id).delete()
+    s.commit()
+    log.warning("An administrator password was reset with the recovery key.")
+    return {"ok": True, "message": "Password reset. Please sign in."}
+
+@app.post("/api/admin/test-email")
+def test_email(req: Request, s: Session = Depends(admin)):
+    limit(req, "test-email", 5)
+    try:
+        email_service.send_email(notify_address(), "Experts Coder test email", "Email notifications are working.")
+    except email_service.EmailError as error:
+        log.error("Test email failed: %s", error)
+        raise HTTPException(502, f"Email delivery failed: {error}. Check the Resend settings and logs.")
+    return {"ok": True, "message": "Resend accepted the test email.", "to": notify_address()}
 
 row = lambda o: {c.name: getattr(o, c.name) for c in o.__table__.columns}
 
 @app.get("/api/admin/data")
-def data(start: Optional[datetime] = None, end: Optional[datetime] = None, s: Session = Depends(admin)):
+def data(req: Request, start: Optional[datetime] = None, end: Optional[datetime] = None, s: Session = Depends(admin)):
     if (start is None) != (end is None):
         raise HTTPException(422, "Provide both start and end times for a date filter.")
     lead_query = s.query(Lead)
@@ -324,7 +465,7 @@ def data(start: Optional[datetime] = None, end: Optional[datetime] = None, s: Se
         lead_query = lead_query.filter(Lead.created >= start_utc, Lead.created < end_utc)
     unique = s.query(func.count(func.distinct(Visit.visitor))).scalar()
     leads = s.query(Lead).count()
-    return {"views": s.query(Visit).count(), "unique": unique, "total": leads,
+    return {"csrf_token": csrf_for(req.cookies["ec_session"]), "views": s.query(Visit).count(), "unique": unique, "total": leads,
             "new": s.query(Lead).filter_by(status="New").count(),
             "leads": [row(x) for x in lead_query.order_by(Lead.id.desc()).limit(200)],
             "visits": [row(x) for x in s.query(Visit).order_by(Visit.id.desc()).limit(100)]}
