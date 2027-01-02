@@ -206,7 +206,7 @@ async def safe_validation_error(request: Request, exc: RequestValidationError):
 COOKIE_SECURE = os.getenv("COOKIE_SECURE") == "1"
 frontend_origins = [
     origin.strip().rstrip("/")
-    for origin in os.getenv("FRONTEND_ORIGINS", "https://frontend-2-tkli.onrender.com").split(",")
+    for origin in os.getenv("FRONTEND_ORIGINS", "https://www.expertscoder.com").split(",")
     if origin.strip()
 ]
 if "*" in frontend_origins:
